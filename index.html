@@ -111,7 +111,7 @@ nav.tabbar button.on{color:var(--accent)}
 <nav class="tabbar" aria-label="Sections"><div class="in" id="tabs"></div></nav>
 <div class="sheetbg" id="sheetbg"><div class="sheet" id="sheet" role="dialog" aria-modal="true"></div></div>
 <div class="toast" id="toast" role="status"></div>
-<input type="file" id="csvfile" accept=".csv,text/csv,text/plain" multiple class="hidden">
+<input type="file" id="csvfile" accept=".csv,.pdf,text/csv,text/plain,application/pdf" multiple class="hidden">
 <input type="file" id="backupfile" accept=".json,application/json" class="hidden">
 
 <script>
@@ -134,12 +134,14 @@ const CATS = {
   'Other':           {c:'#6B7686'},
   'Card payments':   {c:'#3A4452', skip:1},
   'Income':          {c:'#3A4452', skip:1},
+  'Moved to savings':{c:'#3A4452', skip:1},
 };
 const SPEND_CATS = Object.keys(CATS).filter(k => !CATS[k].skip);
 
 // Merchant words checked in order; the first match wins.
 const KW = [
-  ['Card payments', ['payment thank','autopay pay','online payment','mobile payment','payment - thank','epayment','credit crd','card pymt','amex epayment','american express ach','chase credit','payment received','automatic payment']],
+  ['Card payments', ['payment thank','autopay pay','online payment','mobile payment','payment - thank','epayment','credit crd','card pymt','amex epayment','payment to chase card','chase card ending','amex autopay','autopay payment','american express ach','chase credit','payment received','automatic payment']],
+  ['Moved to savings', ['transfer to sav','xfer to sav','to savings','transfer to share','to share savings']],
   ['Income', ['dfas','direct dep','payroll','salary','mil pay']],
   ['Fees & interest', ['interest charge','purchase interest','interest charged','late fee','annual fee','annual membership fee','foreign transaction','cash advance fee','balance transfer fee','returned payment','plan fee']],
   ['Poker', ['coinpoker','gto max','gtomax','gto wizard','gtowizard','upswing','pokerstars','ggpoker','wsop','acr poker','americas cardroom','run it once','poker']],
@@ -369,6 +371,156 @@ function project(st, cut, now){
     if ((teslaT===0 || res.teslaDone) && res.efDone) break;
   }
   return res;
+}
+
+// ---------- PDF statements ----------
+// pages: [[{s, x, y, w}]] text pieces from pdf.js. Returns the text as reading-order lines.
+function pdfLines(pages){
+  const out = [];
+  for (const items of pages){
+    const rows = [];
+    for (const it of items.filter(i => String(i.s).trim())){
+      let r = null;
+      for (const q of rows) if (Math.abs(q.y - it.y) <= 2.5){ r = q; break; }
+      if (!r){ r = {y:it.y, items:[]}; rows.push(r); }
+      r.items.push(it);
+    }
+    rows.sort((a,b) => b.y - a.y);
+    for (const r of rows){
+      r.items.sort((a,b) => a.x - b.x);
+      let line = '', end = null;
+      for (const it of r.items){
+        if (end != null && it.x - end > 1) line += (it.x - end > 12 ? '  ' : ' ');
+        line += it.s; end = it.x + (it.w || 0);
+      }
+      line = line.replace(/\s{3,}/g,'  ').trim();
+      if (line) out.push(line);
+    }
+    out.push('');
+  }
+  return out;
+}
+const MONTHS = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+function fullDate(s){
+  let m = String(s).match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
+  if (m){ let y = m[3]; if (y.length===2) y = '20'+y; return {y:+y, m:+m[1], d:+m[2]}; }
+  m = String(s).match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})/i);
+  if (m) return {y:+m[3], m:MONTHS.indexOf(m[1].toLowerCase())+1, d:+m[2]};
+  return null;
+}
+const iso = o => `${o.y}-${String(o.m).padStart(2,'0')}-${String(o.d).padStart(2,'0')}`;
+// The statement's closing date, so that "11/05" can be given its year.
+function statementEnd(text){
+  const DT = '(\\d{1,2}\\/\\d{1,2}\\/\\d{2,4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?\\s+\\d{1,2},?\\s+\\d{4})';
+  let m = text.match(new RegExp('closing date[^\\d\\n]{0,20}' + DT + '(?:\\s*(?:-|–|to|through)\\s*' + DT + ')?', 'i'));
+  if (m) return fullDate(m[2] || m[1]);
+  m = text.match(new RegExp(DT + '\\s*(?:-|–|to|through|thru)\\s*' + DT, 'i'));
+  if (m) return fullDate(m[2]);
+  m = text.match(new RegExp('(?:statement date|as of|ending)[^\\d\\n]{0,20}' + DT, 'i'));
+  if (m) return fullDate(m[1]);
+  return null;
+}
+const AMT = '\\(?-?\\s?\\$?\\s?[\\d,]*\\d\\.\\d{2}\\)?(?:\\s?(?:CR|DR|-))?';
+function amtVal(s){
+  const t = String(s).trim();
+  let v = parseAmount(t.replace(/\s?(CR|DR)$/i,''));
+  if (/CR$/i.test(t)) v = -Math.abs(v);
+  return v;
+}
+const NOT_TXN = /^(total|subtotal|previous balance|new balance|beginning balance|ending balance|opening balance|closing balance|balance|minimum payment|payment due|credit (limit|access)|available|daily balance|average|annual percentage|statement|page \d|year-to-date|fees charged|interest charged)\b/i;
+const BANKS = [['navy federal','Navy Federal'],['usaa','USAA'],['pentagon federal','PenFed'],['penfed','PenFed'],['armed forces bank','Armed Forces Bank'],['wells fargo','Wells Fargo'],['bank of america','Bank of America'],['capital one','Capital One'],['jpmorgan chase','Chase'],['chase','Chase'],['ally bank','Ally'],['chime','Chime'],['sofi','SoFi'],['discover','Discover'],['citibank','Citi'],['truist','Truist'],['regions','Regions'],['pnc','PNC'],['delta community','Delta Community'],['robins financial','Robins Financial']];
+
+function readPdfStatement(lines, fileName, opts){
+  opts = opts || {};
+  const text = lines.join('\n'), low = text.toLowerCase();
+  if (text.replace(/\s/g,'').length < 40) return {error:"This PDF has no text I can read. It may be a scanned picture. Download the statement again from the bank's website, or use a CSV file."};
+  const isCard = /new balance|minimum payment due|credit limit|payment due date/.test(low);
+  let kind = 'bank';
+  if (/american express|americanexpress\.com/.test(low) && isCard) kind = 'amex';
+  else if (/chase/.test(low) && isCard) kind = 'chase-card';
+  else if (isCard && !/beginning balance|checking|share savings/.test(low)) kind = 'card';
+  const end = statementEnd(text) || (()=>{ const n = new Date(); return {y:n.getFullYear(), m:n.getMonth()+1, d:n.getDate()}; })();
+
+  // Balance, interest rate
+  let balance = null, apr = null, m;
+  if (kind !== 'bank'){
+    m = text.match(/new balance[^\d\n-]{0,25}(-?\$?\s?[\d,]+\.\d{2})/i);
+    if (m) balance = parseAmount(m[1]);
+    for (const l of lines){ if (/purchases?/i.test(l)){ const p = l.match(/(\d{1,2}\.\d{2})\s?%/); if (p){ apr = +p[1]; break; } } }
+  } else {
+    m = text.match(/(?:ending|closing|new) balance[^\d\n-]{0,40}(-?\$?\s?[\d,]+\.\d{2})/i);
+    if (m) balance = parseAmount(m[1]);
+  }
+
+  // Transactions: a date at the start, one or two amounts at the end.
+  const START = /^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\*?\s+(.*)$/;
+  const START2 = /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\s+(.*)$/i;
+  const TAIL = new RegExp('^(.*?)\\s+(' + AMT + ')(?:\\s+(' + AMT + '))?$');
+  let section = null, prevBal = null;
+  const begin = text.match(/(?:beginning|opening|previous) balance[^\d\n-]{0,40}(-?\$?\s?[\d,]+\.\d{2})/i);
+  if (begin) prevBal = parseAmount(begin[1]);
+  const raw = [];
+  for (const l0 of lines){
+    const l = l0.replace(/\s+/g,' ').trim();
+    let mo, da, yr, rest;
+    let s = l.match(START);
+    if (s){ mo = +s[1]; da = +s[2]; yr = s[3]; rest = s[4]; }
+    else if ((s = l.match(START2))){ mo = MONTHS.indexOf(s[1].toLowerCase().slice(0,3))+1; da = +s[2]; rest = s[3]; }
+    if (!s || mo < 1 || mo > 12 || da < 1 || da > 31){
+      // a heading tells us whether the lines under it are money in or out
+      const h = l.toLowerCase();
+      if (h.length < 70 && !/\d\.\d{2}/.test(h)){
+        if (/deposit|credits?\b|addition|money in|payments and( other)? credits|interest (paid|earned)/.test(h)) section = 'in';
+        else if (/withdrawal|debit|subtraction|money out|purchase|checks? (paid|cleared)|fees|atm|card transactions|new charges|interest charged/.test(h)) section = 'out';
+      }
+      continue;
+    }
+    const t = rest.match(TAIL); if (!t) continue;
+    let desc = t[1].replace(/^\d{1,2}\/\d{1,2}(\/\d{2,4})?\s+/,'').replace(/\s+/g,' ').trim();
+    if (!desc || NOT_TXN.test(desc)) continue;
+    let y;
+    if (yr) y = +(yr.length===2 ? '20'+yr : yr);
+    else y = mo > end.m ? end.y - 1 : end.y;
+    const a1 = amtVal(t[2]), a2 = t[3] ? amtVal(t[3]) : null;
+    if (isNaN(a1)) continue;
+    const signed = /^\(|-|CR$/i.test(t[2].trim()) || /-$/.test(t[2].trim());
+    let spend;
+    if (kind !== 'bank') spend = a1;                    // card: charges positive, credits negative
+    else {
+      const amt = Math.abs(a1);
+      let out;
+      if (a2 != null && prevBal != null && !isNaN(a2) && Math.abs(Math.abs(a2 - prevBal) - amt) < 0.015) out = a2 < prevBal;
+      else if (signed) out = a1 < 0;
+      else if (section) out = section === 'out';
+      else out = true;
+      if (a2 != null && !isNaN(a2)) prevBal = a2;
+      spend = out ? amt : -amt;
+    }
+    raw.push({date: iso({y, m:mo, d:da}), desc, a: spend});
+  }
+  if (!raw.length && balance == null) return {error:"I couldn't find any purchases or a balance in this PDF. This bank's layout may be one I can't read yet. A CSV download from the same bank should work."};
+
+  const sign = opts.flip ? -1 : 1, seen = {}, items = [];
+  let skipped = 0;
+  for (const x of raw){
+    const spend = Math.round(x.a*sign*100)/100;
+    const kc = kwCat(x.desc);
+    let cat = null;
+    if (kc==='Card payments' || kc==='Moved to savings') cat = kc;
+    else if (/^(payment|autopay|automatic payment|online payment|mobile payment)\b/i.test(x.desc) && spend < 0 && kind !== 'bank') cat = 'Card payments';
+    else if (kind==='bank' && spend < 0 && kc!=='Cash & transfers') cat = 'Income';
+    if (cat) skipped++;
+    const base = `${x.date}|${spend.toFixed(2)}|${x.desc}`;
+    seen[base] = (seen[base]||0)+1;
+    items.push({date:x.date, desc:x.desc, amount:spend, bankCat:'', fixedCat:cat, n:seen[base], keep:true});
+  }
+  let label;
+  if (kind==='amex') label = 'Amex card';
+  else if (kind==='chase-card') label = 'Chase card';
+  else if (kind==='card') label = 'Credit card';
+  else { const b = BANKS.find(([k]) => low.includes(k)); label = (b ? b[1] + ' ' : '') + (/savings/.test(low) && !/checking/.test(low) ? 'savings' : 'checking'); }
+  const dates = items.map(i=>i.date).sort();
+  return {kind, label, items, skipped, from:dates[0], to:dates[dates.length-1], balance, apr, stmtDate: iso(end), pdf:true, sign};
 }
 /*CORE-END*/
 
@@ -609,11 +761,13 @@ function whatIf(cut){
 // ---------- Add data ----------
 function viewData(){
   const imps = S.imports.slice(-6).reverse();
-  return `<section class="card"><h2>Load card activity</h2>
-    <p style="margin-top:0">Pick the CSV files you downloaded. You can pick several at once, and loading the same file twice won't double anything.</p>
-    <button class="btn primary block" data-act="pick-csv">Choose CSV files</button>
+  return `<section class="card"><h2>Load statements</h2>
+    <p style="margin-top:0">Pick PDF statements from your bank, Chase or Amex, or CSV activity files. You can pick several at once. The app fills in your purchases and balances, and shows you what it found before saving. Loading the same month twice won't double anything.</p>
+    <button class="btn primary block" data-act="pick-csv">Choose PDF or CSV files</button>
     <p class="tiny faint" style="margin-bottom:0">The files are read on this phone only. Nothing is uploaded.</p></section>
-  <section class="card"><h2>How to download them</h2>
+  <section class="card"><h2>PDF statements</h2><ol class="steps small"><li>On your bank's, Chase's or Amex's website or app, open Statements and save the monthly statement PDF to Files.</li><li>Come back here, tap Choose PDF or CSV files and pick it.</li></ol>
+    <p class="small muted" style="margin-bottom:0">A statement that's a scanned picture or locked with a password can't be read. Use a CSV for those.</p></section>
+  <section class="card"><h2>CSV activity files</h2>
     <h3>Chase card</h3><ol class="steps small"><li>Open chase.com in Safari (the Chase app can't download).</li><li>Tap your Sapphire card, then the download icon above your transactions.</li><li>Pick Spreadsheet (CSV) and the dates you want, then Download.</li></ol>
     <h3 style="margin-top:12px">Amex card</h3><ol class="steps small"><li>Open americanexpress.com in Safari and sign in.</li><li>Go to Statements &amp; Activity, then tap Download.</li><li>Pick CSV and the dates you want, then Download.</li></ol>
     <p class="small muted" style="margin-bottom:0">Downloads land in the Files app, in Downloads. Once a month is enough. If a button has moved, look for the word Download near your transactions.</p></section>
@@ -647,12 +801,46 @@ function txSheet(t){
 }
 
 let pending = null; // files waiting for the user to confirm
+let pdfjsP = null;
+function loadPdfJs(){
+  if (!pdfjsP) pdfjsP = new Promise((res, rej) => {
+    const sc = document.createElement('script'); sc.src = 'lib/pdf.min.js';
+    sc.onload = () => { const L = window.pdfjsLib; L.GlobalWorkerOptions.workerSrc = 'lib/pdf.worker.min.js'; res(L); };
+    sc.onerror = () => { pdfjsP = null; rej(new Error('load')); };
+    document.head.appendChild(sc);
+  });
+  return pdfjsP;
+}
+async function pdfToLines(file){
+  const L = await loadPdfJs();
+  const doc = await L.getDocument({data:new Uint8Array(await file.arrayBuffer()), isEvalSupported:false, disableFontFace:true}).promise;
+  const pages = [];
+  for (let p = 1; p <= doc.numPages; p++){
+    const pg = await doc.getPage(p), tc = await pg.getTextContent();
+    pages.push(tc.items.filter(i => 'str' in i).map(i => ({s:i.str, x:i.transform[4], y:i.transform[5], w:i.width})));
+  }
+  doc.destroy();
+  return pdfLines(pages);
+}
 async function handleCSV(files){
   const parsed = [];
+  openSheet('<h3>Reading your files…</h3><p class="muted small">This happens on your phone. Nothing is uploaded.</p>');
   for (const f of files){
-    const text = await f.text();
-    const r = readStatement(text, f.name);
-    parsed.push({file:f.name, text, r});
+    const isPdf = /\.pdf$/i.test(f.name) || f.type === 'application/pdf';
+    if (isPdf){
+      try{
+        const lines = await pdfToLines(f);
+        parsed.push({file:f.name, lines, r:readPdfStatement(lines, f.name)});
+      }catch(e){
+        const msg = e && e.name === 'PasswordException' ? "This PDF is locked with a password. Download it again without a password, or use a CSV file."
+          : e && e.message === 'load' ? "The PDF reader didn't load. Open the app once with a signal, then try again."
+          : "I couldn't open this PDF.";
+        parsed.push({file:f.name, r:{error:msg}});
+      }
+    } else {
+      const text = await f.text();
+      parsed.push({file:f.name, text, r:readStatement(text, f.name)});
+    }
   }
   pending = parsed;
   showImport();
@@ -661,26 +849,52 @@ function showImport(){
   const known = [...new Set(S.accounts.filter(a=>a.type==='card'||a.type==='checking').map(a=>a.name).concat(S.txns.map(t=>t.acct)).filter(Boolean))];
   openSheet(`<h3>Check before adding</h3>` + pending.map((p,i) => {
     if (p.r.error) return `<div class="card" style="margin:10px 0"><b>${esc(p.file)}</b><p class="bad small">${esc(p.r.error)}</p></div>`;
-    const spend = p.r.items.filter(x=>!x.fixedCat).reduce((s,x)=>s+x.amount,0);
-    const n = p.r.items.filter(x=>!x.fixedCat).length;
+    const kept = p.r.items.filter(x=>x.keep!==false);
+    const spend = kept.filter(x=>!x.fixedCat).reduce((s,x)=>s+x.amount,0);
+    const n = kept.filter(x=>!x.fixedCat).length;
+    const isCardStmt = p.r.kind && p.r.kind !== 'bank' && p.r.kind !== 'chase-bank' && p.r.kind !== 'generic';
+    const bal = p.r.balance;
     return `<div class="card" style="margin:10px 0"><b>${esc(p.file)}</b>
-      <div class="small muted">${dayName(p.r.from)} to ${dayName(p.r.to)} · ${n} purchases · ${fmt(spend,1)} spent${p.r.skipped?` · ${p.r.skipped} card payments or deposits left out`:''}</div>
+      <div class="small muted">${p.r.items.length ? `${dayName(p.r.from)} to ${dayName(p.r.to)} · ${n} purchases · ${fmt(spend,1)} spent${p.r.skipped?` · ${p.r.skipped} payments, deposits or transfers left out of spending`:''}` : 'No purchases found, only the balance.'}</div>
       <label class="f"><span>Which account is this?</span><input type="text" list="acctnames" data-imp-acct="${i}" value="${esc(p.acct || p.r.label)}" placeholder="e.g. Chase card"></label>
-      <div class="tiny faint">Spending looks wrong (refunds counted as purchases)? <button class="link tiny" data-act="flip" data-i="${i}">Flip it</button></div></div>`;
+      ${bal!=null ? `<label class="check"><input type="checkbox" data-imp-bal="${i}" ${p.noBal?'':'checked'}> Set this account's ${isCardStmt?'amount owed':'balance'} to <b class="num">${fmt(Math.abs(bal),1)}</b>${p.r.stmtDate?` (statement ${dayName(p.r.stmtDate)})`:''}${isCardStmt && p.r.apr?`, rate ${p.r.apr}%`:''}</label>` : ''}
+      ${p.r.pdf && p.r.items.length ? `<details style="margin-top:6px"><summary class="small" style="cursor:pointer;color:var(--accent);font-weight:600">Check the ${p.r.items.length} lines I found</summary>
+        <div class="tiny faint" style="margin:6px 0">Untick anything that isn't a real purchase or payment.</div>
+        ${p.r.items.map((x,j)=>`<label class="check" style="font-size:13px;align-items:flex-start"><input type="checkbox" data-imp-keep="${i}:${j}" ${x.keep!==false?'checked':''}>
+          <span style="flex:1;min-width:0"><span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.desc)}</span><span class="faint">${dayName(x.date)}${x.fixedCat?' · '+esc(x.fixedCat):''}</span></span>
+          <span class="num" style="${x.amount<0?'color:var(--good)':''}">${x.amount<0?'+':''}${fmt(Math.abs(x.amount),1)}</span></label>`).join('')}</details>` : ''}
+      ${p.r.items.length ? `<div class="tiny faint" style="margin-top:6px">Money in and out backwards? <button class="link tiny" data-act="flip" data-i="${i}">Flip it</button></div>` : ''}</div>`;
   }).join('') + `<datalist id="acctnames">${known.concat(['Chase card','Amex card']).filter((v,i,a)=>a.indexOf(v)===i).map(n=>`<option value="${esc(n)}">`).join('')}</datalist>
     <div class="grid2" style="margin-top:10px"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="do-import" ${pending.some(p=>!p.r.error)?'':'disabled'}>Add to my app</button></div>`);
 }
 function doImport(){
-  let added = 0, dup = 0;
+  let added = 0, dup = 0, bals = 0;
   const ids = new Set(S.txns.map(t=>t.id));
+  // Same account, day and amount counts as already here, so a CSV and a PDF of the same month don't double up.
+  const have = {};
+  for (const t of S.txns){ const k = `${t.acct.toLowerCase()}|${t.date}|${t.amount.toFixed(2)}`; have[k] = (have[k]||0)+1; }
   pending.forEach((p,i) => {
     if (p.r.error) return;
     const inp = document.querySelector(`[data-imp-acct="${i}"]`);
     const acct = (inp && inp.value.trim()) || p.r.label || 'Card';
+    const balBox = document.querySelector(`[data-imp-bal="${i}"]`);
+    if (p.r.balance != null && balBox && balBox.checked){
+      const isCard = !['bank','chase-bank','generic'].includes(p.r.kind);
+      let a = S.accounts.find(x => x.name.toLowerCase() === acct.toLowerCase());
+      if (!a){ a = {id:uid(), name:acct, type: isCard ? 'card' : (/saving/i.test(acct) ? 'savings' : 'checking'), apr:''}; S.accounts.push(a); }
+      a.balance = isCard ? Math.max(0, p.r.balance) : p.r.balance;
+      if (isCard && p.r.apr && (a.apr===''||a.apr==null)) a.apr = String(p.r.apr);
+      a.updated = p.r.stmtDate ? new Date(p.r.stmtDate + 'T12:00:00').toISOString() : new Date().toISOString();
+      bals++;
+    }
+    const fileSeen = {};
     let n = 0;
     for (const it of p.r.items){
+      if (it.keep === false) continue;
       const id = txId(acct, it);
-      if (ids.has(id)){ dup++; continue; }
+      const k = `${acct.toLowerCase()}|${it.date}|${it.amount.toFixed(2)}`;
+      fileSeen[k] = (fileSeen[k]||0)+1;
+      if (ids.has(id) || fileSeen[k] <= (have[k]||0)){ dup++; continue; }
       ids.add(id);
       const t = {id, date:it.date, desc:it.desc, amount:it.amount, acct, bankCat:it.bankCat};
       t.cat = it.fixedCat || categorize(t, S.rules);
@@ -690,8 +904,8 @@ function doImport(){
   });
   S.imports = S.imports.slice(-50);
   save(); closeSheet(); selMonth = null; selCat = null;
-  toast(`Added ${added} purchase${added===1?'':'s'}${dup?`, skipped ${dup} already here`:''}`);
-  go('spend');
+  toast(`Added ${added} line${added===1?'':'s'}${dup?`, skipped ${dup} already here`:''}${bals?`, updated ${bals} balance${bals>1?'s':''}`:''}`);
+  go(added ? 'spend' : 'home');
 }
 
 async function exportBackup(){
@@ -733,7 +947,7 @@ document.addEventListener('click', e => {
   else if (act==='pick-csv') $('#csvfile').click();
   else if (act==='flip'){
     const p = pending[+b.dataset.i], inp = document.querySelector(`[data-imp-acct="${b.dataset.i}"]`);
-    if (inp) p.acct = inp.value; p.flip = !p.flip; p.r = readStatement(p.text, p.file, {flip:p.flip}); showImport();
+    if (inp) p.acct = inp.value; p.flip = !p.flip; p.r = p.lines ? readPdfStatement(p.lines, p.file, {flip:p.flip}) : readStatement(p.text, p.file, {flip:p.flip}); showImport();
   }
   else if (act==='do-import') doImport();
   else if (act==='add-bill'){ S.plan.bills.push({name:'', amount:''}); save(); render(); }
@@ -747,6 +961,8 @@ document.addEventListener('change', e => {
   const el = e.target;
   if (el.id==='a-type'){ const card = el.value==='card'; $('#a-aprwrap').classList.toggle('hidden', !card); $('#a-ballab').textContent = card ? 'Amount you owe' : 'Balance'; return; }
   if (el.dataset.budget!=null){ const v = el.value===''?0:+el.value; if (v>0) S.budgets[el.dataset.budget] = v; else delete S.budgets[el.dataset.budget]; save(); render(); return; }
+  if (el.dataset.impKeep){ const [i,j] = el.dataset.impKeep.split(':').map(Number); pending[i].r.items[j].keep = el.checked; return; }
+  if (el.dataset.impBal!=null){ pending[+el.dataset.impBal].noBal = !el.checked; return; }
   if (el.dataset.plan){ S.plan[el.dataset.plan] = el.value; save(); render(); return; }
   if (el.dataset.billName!=null){ S.plan.bills[+el.dataset.billName].name = el.value; save(); return; }
   if (el.dataset.billAmt!=null){ S.plan.bills[+el.dataset.billAmt].amount = el.value; save(); render(); return; }
